@@ -16,6 +16,25 @@ var userG singleflight.Group[*model.User]
 var guestUser *model.User
 var adminUser *model.User
 
+func enforceAdminUserDefaults(u *model.User) error {
+	if u == nil || !u.IsAdmin() {
+		return nil
+	}
+	changed := false
+	if utils.FixAndCleanPath(u.BasePath) != "/" {
+		u.BasePath = "/"
+		changed = true
+	}
+	if u.Permission != 0xFFFF {
+		u.Permission = 0xFFFF
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return db.UpdateUser(u)
+}
+
 func GetAdmin() (*model.User, error) {
 	if adminUser == nil {
 		role, err := GetRoleByName("admin")
@@ -26,7 +45,12 @@ func GetAdmin() (*model.User, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := enforceAdminUserDefaults(user); err != nil {
+			return nil, err
+		}
 		adminUser = user
+	} else if err := enforceAdminUserDefaults(adminUser); err != nil {
+		return nil, err
 	}
 	return adminUser, nil
 }
@@ -59,11 +83,17 @@ func GetUserByName(username string) (*model.User, error) {
 		return nil, errs.EmptyUsername
 	}
 	if user, ok := userCache.Get(username); ok {
+		if err := enforceAdminUserDefaults(user); err != nil {
+			return nil, err
+		}
 		return user, nil
 	}
 	user, err, _ := userG.Do(username, func() (*model.User, error) {
 		_user, err := db.GetUserByName(username)
 		if err != nil {
+			return nil, err
+		}
+		if err := enforceAdminUserDefaults(_user); err != nil {
 			return nil, err
 		}
 		userCache.Set(username, _user, cache.WithEx[*model.User](time.Hour))
@@ -81,26 +111,9 @@ func GetUsers(pageIndex, pageSize int) (users []model.User, count int64, err err
 }
 
 func CreateUser(u *model.User) error {
-	u.BasePath = utils.FixAndCleanPath(u.BasePath)
-
-	err := db.CreateUser(u)
-	if err != nil {
-		return err
-	}
-
-	roles, err := GetRolesByUserID(u.ID)
-	if err == nil {
-		for _, role := range roles {
-			if len(role.PermissionScopes) > 0 {
-				u.BasePath = utils.FixAndCleanPath(role.PermissionScopes[0].Path)
-				break
-			}
-		}
-		_ = db.UpdateUser(u)
-		userCache.Del(u.Username)
-	}
-
-	return nil
+	// Role permission scopes use absolute paths; users always browse from /.
+	u.BasePath = "/"
+	return db.CreateUser(u)
 }
 
 func DeleteUserById(id uint) error {
@@ -127,19 +140,15 @@ func UpdateUser(u *model.User) error {
 		guestUser = nil
 	}
 	userCache.Del(old.Username)
-	u.BasePath = utils.FixAndCleanPath(u.BasePath)
-	//if len(u.Role) > 0 {
-	//	roles, err := GetRolesByUserID(u.ID)
-	//	if err == nil {
-	//		for _, role := range roles {
-	//			if len(role.PermissionScopes) > 0 {
-	//				u.BasePath = utils.FixAndCleanPath(role.PermissionScopes[0].Path)
-	//				break
-	//			}
-	//		}
-	//	}
-	//}
+	u.BasePath = "/"
 	return db.UpdateUser(u)
+}
+
+// ClearUserCache drops users loaded before a startup data migration committed.
+func ClearUserCache() {
+	userCache.Clear()
+	guestUser = nil
+	adminUser = nil
 }
 
 func Cancel2FAByUser(u *model.User) error {

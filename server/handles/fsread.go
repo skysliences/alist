@@ -35,6 +35,7 @@ type DirReq struct {
 type ObjResp struct {
 	Id           string                     `json:"id"`
 	Path         string                     `json:"path"`
+	VirtualPath  string                     `json:"virtual_path"`
 	Name         string                     `json:"name"`
 	Size         int64                      `json:"size"`
 	IsDir        bool                       `json:"is_dir"`
@@ -49,17 +50,23 @@ type ObjResp struct {
 }
 
 type FsListResp struct {
-	Content  []ObjLabelResp `json:"content"`
-	Total    int64          `json:"total"`
-	Readme   string         `json:"readme"`
-	Header   string         `json:"header"`
-	Write    bool           `json:"write"`
-	Provider string         `json:"provider"`
+	Content       []ObjLabelResp `json:"content"`
+	Total         int64          `json:"total"`
+	FilteredTotal int64          `json:"filtered_total"`
+	Page          int            `json:"page"`
+	PerPage       int            `json:"per_page"`
+	HasMore       bool           `json:"has_more"`
+	PagesTotal    int            `json:"pages_total"`
+	Readme        string         `json:"readme"`
+	Header        string         `json:"header"`
+	Write         bool           `json:"write"`
+	Provider      string         `json:"provider"`
 }
 
 type ObjLabelResp struct {
 	Id           string                     `json:"id"`
 	Path         string                     `json:"path"`
+	VirtualPath  string                     `json:"virtual_path"`
 	Name         string                     `json:"name"`
 	Size         int64                      `json:"size"`
 	IsDir        bool                       `json:"is_dir"`
@@ -74,13 +81,21 @@ type ObjLabelResp struct {
 	StorageClass string                     `json:"storage_class,omitempty"`
 }
 
+const (
+	DefaultPerPage = 200
+	MaxPerPage     = 500
+	AllPerPage     = -1
+)
+
 func FsList(c *gin.Context) {
 	var req ListReq
 	if err := c.ShouldBind(&req); err != nil {
 		common.ErrorResp(c, err, 400)
 		return
 	}
-	req.Validate()
+	effPage, effPerPage := normalizeListPage(req.Page, req.PerPage)
+	req.Page = effPage
+	req.PerPage = effPerPage
 	user := c.MustGet("user").(*model.User)
 	reqPath, err := user.JoinPath(req.Path)
 	if err != nil {
@@ -104,6 +119,11 @@ func FsList(c *gin.Context) {
 		common.ErrorStrResp(c, "Refresh without permission", 403)
 		return
 	}
+	provider := "unknown"
+	storage, storageErr := fs.GetStorage(reqPath, &fs.GetStoragesArgs{})
+	if storageErr == nil {
+		provider = storage.GetStorage().Driver
+	}
 	objs, err := fs.List(c, reqPath, &fs.ListArgs{Refresh: req.Refresh})
 	if err != nil {
 		common.ErrorResp(c, err, 500)
@@ -116,19 +136,23 @@ func FsList(c *gin.Context) {
 			filtered = append(filtered, obj)
 		}
 	}
-	total, objs := pagination(filtered, &req.PageReq)
-	provider := "unknown"
-	storage, err := fs.GetStorage(reqPath, &fs.GetStoragesArgs{})
-	if err == nil {
-		provider = storage.GetStorage().Driver
-	}
+	total, pageObjs := pagination(filtered, &req.PageReq)
+	respContent := toObjsResp(pageObjs, reqPath, isEncrypt(meta, reqPath))
+	pagesTotal := calcPagesTotal(total, req.PerPage)
+	hasMore := req.PerPage != AllPerPage && req.Page*req.PerPage < total
+
 	common.SuccessResp(c, FsListResp{
-		Content:  toObjsResp(objs, reqPath, isEncrypt(meta, reqPath)),
-		Total:    int64(total),
-		Readme:   getReadme(meta, reqPath),
-		Header:   getHeader(meta, reqPath),
-		Write:    common.HasPermission(perm, common.PermWrite) || common.CanWrite(meta, reqPath),
-		Provider: provider,
+		Content:       respContent,
+		Total:         int64(total),
+		FilteredTotal: int64(total),
+		Page:          req.Page,
+		PerPage:       req.PerPage,
+		HasMore:       hasMore,
+		PagesTotal:    pagesTotal,
+		Readme:        getReadme(meta, reqPath),
+		Header:        getHeader(meta, reqPath),
+		Write:         common.HasPermission(perm, common.PermWrite) || common.CanWrite(meta, reqPath),
+		Provider:      provider,
 	})
 }
 
@@ -226,9 +250,43 @@ func isEncrypt(meta *model.Meta, path string) bool {
 	return true
 }
 
+func normalizeListPage(page, perPage int) (int, int) {
+	effPage := page
+	if effPage <= 0 {
+		effPage = 1
+	}
+	effPerPage := perPage
+	if effPerPage < 0 {
+		return effPage, AllPerPage
+	}
+	if effPerPage == 0 {
+		effPerPage = DefaultPerPage
+	}
+	if effPerPage > MaxPerPage {
+		effPerPage = MaxPerPage
+	}
+	return effPage, effPerPage
+}
+
+func calcPagesTotal(total, perPage int) int {
+	if perPage == AllPerPage {
+		if total > 0 {
+			return 1
+		}
+		return 0
+	}
+	if total <= 0 || perPage <= 0 {
+		return 0
+	}
+	return (total + perPage - 1) / perPage
+}
+
 func pagination(objs []model.Obj, req *model.PageReq) (int, []model.Obj) {
 	pageIndex, pageSize := req.Page, req.PerPage
 	total := len(objs)
+	if pageSize == AllPerPage {
+		return total, objs
+	}
 	start := (pageIndex - 1) * pageSize
 	if start > total {
 		return total, []model.Obj{}
@@ -262,6 +320,7 @@ func toObjsResp(objs []model.Obj, parent string, encrypt bool) []ObjLabelResp {
 		resp = append(resp, ObjLabelResp{
 			Id:           obj.GetID(),
 			Path:         obj.GetPath(),
+			VirtualPath:  utils.FixAndCleanPath(stdpath.Join(parent, obj.GetName())),
 			Name:         obj.GetName(),
 			Size:         obj.GetSize(),
 			IsDir:        obj.IsDir(),
@@ -290,6 +349,7 @@ type FsGetResp struct {
 	Readme   string         `json:"readme"`
 	Header   string         `json:"header"`
 	Provider string         `json:"provider"`
+	WebProxy bool           `json:"web_proxy"`
 	Related  []ObjLabelResp `json:"related"`
 }
 
@@ -324,21 +384,32 @@ func FsGet(c *gin.Context) {
 	}
 	var rawURL string
 
-	storage, err := fs.GetStorage(reqPath, &fs.GetStoragesArgs{})
+	storage, storageErr := fs.GetStorage(reqPath, &fs.GetStoragesArgs{})
 	provider := "unknown"
-	if err == nil {
+	if storageErr == nil {
 		provider = storage.Config().Name
 	}
 	if !obj.IsDir() {
-		if err != nil {
-			common.ErrorResp(c, err, 500)
+		if storageErr != nil {
+			common.ErrorResp(c, storageErr, 500)
 			return
 		}
-		if storage.Config().MustProxy() || storage.GetStorage().WebProxy {
-			query := ""
-			if isEncrypt(meta, reqPath) || setting.GetBool(conf.SignAll) {
-				query = "?sign=" + sign.Sign(reqPath)
-			}
+		query := ""
+		if isEncrypt(meta, reqPath) || setting.GetBool(conf.SignAll) {
+			query = "?sign=" + sign.Sign(reqPath)
+		}
+		forceRedirectRawURL := storage.GetStorage().Driver == "BaiduYouth"
+		forcePreviewRawURL := storage.GetStorage().Driver == "Lark" && isLarkCloudDocName(obj.GetName())
+		forceProxyRawURL := storage.GetStorage().Driver == "Quark" && utils.GetFileType(obj.GetName()) == conf.VIDEO
+		if forceRedirectRawURL {
+			// Baidu Youth direct links are minted per request and are not stable enough
+			// to expose as fs/get raw_url. Return the local /d endpoint so the frontend
+			// obtains a fresh link on each download click.
+			rawURL = fmt.Sprintf("%s/d%s%s",
+				common.GetApiUrl(c.Request),
+				utils.EncodePath(reqPath, true),
+				query)
+		} else if !forcePreviewRawURL && (storage.Config().MustProxy() || storage.GetStorage().WebProxy || forceProxyRawURL) {
 			if storage.GetStorage().DownProxyUrl != "" {
 				rawURL = common.BuildDownProxyURL(
 					storage.GetStorage().DownProxyUrl,
@@ -384,6 +455,7 @@ func FsGet(c *gin.Context) {
 		ObjResp: ObjResp{
 			Id:           obj.GetID(),
 			Path:         obj.GetPath(),
+			VirtualPath:  utils.FixAndCleanPath(reqPath),
 			Name:         obj.GetName(),
 			Size:         obj.GetSize(),
 			IsDir:        obj.IsDir(),
@@ -400,6 +472,7 @@ func FsGet(c *gin.Context) {
 		Readme:   getReadme(meta, reqPath),
 		Header:   getHeader(meta, reqPath),
 		Provider: provider,
+		WebProxy: storageErr == nil && storage.GetStorage().WebProxy,
 		Related:  toObjsResp(related, parentPath, isEncrypt(parentMeta, parentPath)),
 	})
 }
@@ -416,6 +489,22 @@ func filterRelated(objs []model.Obj, obj model.Obj) []model.Obj {
 		}
 	}
 	return related
+}
+
+func isLarkCloudDocName(name string) bool {
+	for _, suffix := range []string{
+		".lark-doc",
+		".lark-docx",
+		".lark-sheet",
+		".lark-bitable",
+		".lark-mindnote",
+		".lark-slides",
+	} {
+		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 type FsOtherReq struct {

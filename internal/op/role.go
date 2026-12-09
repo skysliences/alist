@@ -17,8 +17,31 @@ import (
 var roleCache = cache.NewMemCache[*model.Role](cache.WithShards[*model.Role](2))
 var roleG singleflight.Group[*model.Role]
 
+// ClearRoleCache invalidates role snapshots after a committed upgrade migration.
+func ClearRoleCache() {
+	roleCache.Clear()
+}
+
 func init() {
 	model.FetchRole = GetRole
+}
+
+func enforceAdminRoleDefaults(r *model.Role) error {
+	if r == nil || r.Name != "admin" {
+		return nil
+	}
+	if len(r.PermissionScopes) == 1 {
+		scopePath := utils.FixAndCleanPath(r.PermissionScopes[0].Path)
+		if scopePath == "/" && r.PermissionScopes[0].Permission == 0xFFFF {
+			r.PermissionScopes[0].Path = "/"
+			return nil
+		}
+	}
+
+	r.PermissionScopes = []model.PermissionEntry{
+		{Path: "/", Permission: 0xFFFF},
+	}
+	return db.UpdateRole(r)
 }
 
 func GetRole(id uint) (*model.Role, error) {
@@ -31,7 +54,11 @@ func GetRole(id uint) (*model.Role, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := enforceAdminRoleDefaults(_r); err != nil {
+			return nil, err
+		}
 		roleCache.Set(key, _r, cache.WithEx[*model.Role](time.Hour))
+		roleCache.Set(_r.Name, _r, cache.WithEx[*model.Role](time.Hour))
 		return _r, nil
 	})
 	return r, err
@@ -46,7 +73,11 @@ func GetRoleByName(name string) (*model.Role, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := enforceAdminRoleDefaults(_r); err != nil {
+			return nil, err
+		}
 		roleCache.Set(name, _r, cache.WithEx[*model.Role](time.Hour))
+		roleCache.Set(fmt.Sprint(_r.ID), _r, cache.WithEx[*model.Role](time.Hour))
 		return _r, nil
 	})
 	return r, err
@@ -89,7 +120,11 @@ func GetRolesByUserID(userID uint) ([]model.Role, error) {
 			if err != nil {
 				return nil, err
 			}
+			if err := enforceAdminRoleDefaults(_r); err != nil {
+				return nil, err
+			}
 			roleCache.Set(key, _r, cache.WithEx[*model.Role](time.Hour))
+			roleCache.Set(_r.Name, _r, cache.WithEx[*model.Role](time.Hour))
 			return _r, nil
 		})
 		if err != nil {
